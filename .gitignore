@@ -1,0 +1,30 @@
+﻿# Entorno y variables secretas
+.env
+.env.local
+*.pem
+*.key
+
+# Python y caché
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+.venv
+
+# Logs y bases de datos locales
+*.log
+*.sqlite
+*.sqlite3
+
+# IDEs y sistemas operativos
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
