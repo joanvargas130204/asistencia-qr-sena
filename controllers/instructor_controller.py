@@ -8,7 +8,7 @@ from models import ficha, sesion as modelo_sesion, asistencia, alerta, auditoria
 from models.dashboard import obtener_metricas_instructor
 from controllers.seguridad import generar_codigo_qr, obtener_ip_real
 from config import Config
-import qrcode
+from urllib.parse import urlparse
 import io
 import base64
 import socket
@@ -46,15 +46,51 @@ def obtener_host_publico(req):
 
 
 def generar_imagen_qr(contenido):
-    """Genera una imagen QR en formato base64 para mostrar en el navegador."""
-    qr = qrcode.QRCode(version=1, box_size=10, border=2)
-    qr.add_data(contenido)
-    qr.make(fit=True)
-    img = qr.make_image(fill_color='#12140F', back_color='white')
+    """
+    Genera una imagen QR PNG en base64 para mostrar en el navegador.
+    Usa la librería `qrcode` (requirements.txt); si no está instalada usa el codificador
+    QR de reportlab + Pillow, de modo que el sistema nunca se queda sin QR.
+    """
     buffer = io.BytesIO()
-    img.save(buffer, format='PNG')
-    buffer.seek(0)
+    try:
+        import qrcode
+        qr = qrcode.QRCode(version=None, box_size=10, border=2)
+        qr.add_data(contenido)
+        qr.make(fit=True)
+        qr.make_image(fill_color='#12140F', back_color='white').save(buffer, format='PNG')
+    except ImportError:
+        from PIL import Image, ImageDraw
+        from reportlab.graphics.barcode import qrencoder
+        qr = qrencoder.QRCode(None, qrencoder.QRErrorCorrectLevel.M)
+        qr.addData(contenido)
+        qr.make()
+        n, caja, borde = qr.getModuleCount(), 10, 2
+        lado = (n + 2 * borde) * caja
+        img = Image.new('RGB', (lado, lado), 'white')
+        dib = ImageDraw.Draw(img)
+        for r in range(n):
+            for c in range(n):
+                if qr.isDark(r, c):
+                    x, y = (c + borde) * caja, (r + borde) * caja
+                    dib.rectangle([x, y, x + caja - 1, y + caja - 1], fill='#12140F')
+        img.save(buffer, format='PNG')
     return base64.b64encode(buffer.getvalue()).decode('utf-8')
+
+
+def _volver(defecto):
+    """Redirige a la página anterior SOLO si es del mismo sitio (evita open redirect por Referer)."""
+    ref = request.referrer
+    if ref:
+        p = urlparse(ref)
+        if p.netloc == request.host:
+            return redirect(ref)
+    return redirect(defecto)
+
+
+def _puede_gestionar(instructor_id_a, instructor_id_b=None):
+    """Admin siempre; instructor solo si es dueño de la sesión o de la ficha."""
+    uid = session.get('user_id')
+    return session.get('rol') == 'admin' or uid in (instructor_id_a, instructor_id_b)
 
 
 # ============================================================
@@ -94,9 +130,11 @@ def sesion():
 def generar_sesion():
     """Crea una nueva sesión de asistencia y genera el primer QR."""
     ficha_id = request.form.get('ficha_id')
-    if not ficha_id:
-        flash('Debes seleccionar una ficha válida para iniciar la sesión', 'warning')
+    ficha_obj = ficha.obtener_por_id(ficha_id) if (ficha_id or '').isdigit() else None
+    if not ficha_obj or ficha_obj['estado'] != 'activa':
+        flash('Debes seleccionar una ficha activa válida para iniciar la sesión', 'warning')
         return redirect(url_for('instructor.sesion'))
+    ficha_id = ficha_obj['id']
         
     # Validar si ya tiene una sesión activa
     activa = modelo_sesion.obtener_activa_por_instructor(session['user_id'])
@@ -122,26 +160,25 @@ def generar_sesion():
 @instructor_bp.route('/instructor/sesion/cerrar', methods=['POST'])
 @requiere_rol('instructor')
 def cerrar_sesion():
-    """Cierra la ventana de registro de una sesión y marca inasistencias de forma atómica."""
+    """Cierra la ventana de registro, marca ausentes de forma atómica y recalcula alertas."""
     sesion_id_form = request.form.get('sesion_id')
-    
-    if sesion_id_form:
-        sesion_target = modelo_sesion.obtener_por_id(sesion_id_form)
-        if sesion_target and (sesion_target['instructor_id'] == session['user_id'] or session.get('rol') == 'admin'):
-            modelo_sesion.cerrar(sesion_id_form)
-            ip = obtener_ip_real(request)
-            auditoria.registrar(session['user_id'], ip, 'SESION_CERRADA', 'exitoso', f'Sesión {sesion_id_form}')
-            flash('Sesión de asistencia cerrada correctamente. Se consolidaron las ausencias.', 'success')
+    objetivo = modelo_sesion.obtener_por_id(sesion_id_form) if (sesion_id_form or '').isdigit() \
+        else modelo_sesion.obtener_activa_por_instructor(session['user_id'])
+
+    if not objetivo:
+        flash('No hay una sesión activa para cerrar.', 'warning')
+    elif objetivo['estado'] != 'activa':
+        flash('Esa sesión ya estaba cerrada.', 'warning')
+    elif not _puede_gestionar(objetivo['instructor_id']):
+        flash('No tienes permiso para cerrar esa sesión.', 'error')
     else:
-        activa = modelo_sesion.obtener_activa_por_instructor(session['user_id'])
-        if activa:
-            modelo_sesion.cerrar(activa['id'])
-            ip = obtener_ip_real(request)
-            auditoria.registrar(session['user_id'], ip, 'SESION_CERRADA', 'exitoso', f'Sesión {activa["id"]}')
-            flash('Ventana de asistencia cerrada. Se marcaron ausencias automáticamente.', 'success')
-            
-    redirect_url = request.referrer or url_for('instructor.sesion')
-    return redirect(redirect_url)
+        modelo_sesion.cerrar(objetivo['id'])
+        alertas_activas = alerta.evaluar_ficha(objetivo['ficha_id'])
+        auditoria.registrar(session['user_id'], obtener_ip_real(request), 'SESION_CERRADA', 'exitoso',
+                            f'Sesión {objetivo["id"]}. Alertas activas en la ficha: {alertas_activas}')
+        flash('Sesión cerrada. Se consolidaron las ausencias y se actualizaron las alertas de deserción.', 'success')
+
+    return _volver(url_for('instructor.sesion'))
 
 
 @instructor_bp.route('/instructor/sesion/qr')
@@ -162,8 +199,10 @@ def api_qr():
     url_qr = f"{base_url}{ruta_aprendiz}"
     imagen_base64 = generar_imagen_qr(url_qr)
     
+    import time as _t
     return jsonify({
         'codigo': codigo,
+        'expira_en': Config.QR_ROTACION_SEGUNDOS - int(_t.time()) % Config.QR_ROTACION_SEGUNDOS,
         'imagen_base64': imagen_base64,
         'url_qr': url_qr,
         'base_url': base_url
@@ -261,30 +300,31 @@ def corregir_asistencia():
     """Corrige manualmente un registro de asistencia con auditoría completa."""
     asistencia_id = request.form.get('asistencia_id')
     nuevo_estado = request.form.get('estado', 'corregido')
-    motivo = (request.form.get('motivo') or '').strip()
-    
-    if not asistencia_id:
-        flash('Registro de asistencia no especificado.', 'error')
-        return redirect(url_for('instructor.historial'))
-        
+    motivo = (request.form.get('motivo') or '').strip()[:500]
+
+    registro = asistencia.obtener_por_id(asistencia_id) if (asistencia_id or '').isdigit() else None
+    if not registro:
+        flash('Registro de asistencia no encontrado.', 'error')
+        return _volver(url_for('instructor.historial'))
+    if nuevo_estado not in ('presente', 'ausente', 'corregido'):
+        flash('Estado de asistencia no válido.', 'error')
+        return _volver(url_for('instructor.historial'))
+    if not _puede_gestionar(registro['sesion_instructor_id'], registro['ficha_instructor_id']):
+        auditoria.registrar(session['user_id'], obtener_ip_real(request), 'CORRECCION_ASISTENCIA', 'fallido',
+                            f'Intento sin permiso sobre el registro {asistencia_id}')
+        flash('Solo puedes corregir registros de tus propias sesiones o fichas.', 'error')
+        return _volver(url_for('instructor.historial'))
+
     if not motivo:
         motivo = 'Ajuste manual de asistencia realizado por el instructor.'
-    
-    asistencia.corregir(asistencia_id, nuevo_estado, motivo)
-    
-    ip = obtener_ip_real(request)
+
+    asistencia.corregir(registro['id'], nuevo_estado, motivo)
+    alerta.evaluar_ficha(registro['ficha_id'])
     auditoria.registrar(
-        session['user_id'],
-        ip,
-        'CORRECCION_ASISTENCIA',
-        'exitoso',
-        f'Registro ID {asistencia_id} modificado a estado "{nuevo_estado}". Justificación: {motivo}'
-    )
+        session['user_id'], obtener_ip_real(request), 'CORRECCION_ASISTENCIA', 'exitoso',
+        f'Registro ID {registro["id"]}: {registro["estado"]} -> "{nuevo_estado}". Justificación: {motivo}')
     flash(f'Registro actualizado correctamente a "{nuevo_estado}".', 'success')
-    
-    # Retornar a la misma página y filtros
-    redirect_url = request.referrer or url_for('instructor.historial')
-    return redirect(redirect_url)
+    return _volver(url_for('instructor.historial'))
 
 
 @instructor_bp.route('/instructor/historial/exportar')
@@ -459,6 +499,13 @@ def exportar_excel():
     ws.column_dimensions['D'].width = max(ws.column_dimensions['D'].width, 30)
     ws.column_dimensions['I'].width = max(ws.column_dimensions['I'].width, 28)
     
+    # Neutralizar inyección de fórmulas (=, +, -, @) en celdas con texto de usuario
+    for fila in ws.iter_rows(min_row=8):
+        for celda in fila:
+            if isinstance(celda.value, str) and celda.value[:1] in ('=', '+', '-', '@'):
+                celda.value = "'" + celda.value
+                celda.data_type = 's'
+
     out = io.BytesIO()
     wb.save(out)
     out.seek(0)
@@ -487,13 +534,20 @@ def alertas():
 @instructor_bp.route('/instructor/alertas/atender', methods=['POST'])
 @requiere_rol('instructor')
 def atender_alerta():
-    """Marca una alerta como atendida con nota de seguimiento."""
+    """Marca una alerta como atendida con nota de seguimiento (solo el instructor de la ficha)."""
     alerta_id = request.form.get('alerta_id')
-    nota = request.form.get('nota', '')
-    
-    alerta.atender(alerta_id, nota)
-    
-    ip = obtener_ip_real(request)
-    auditoria.registrar(session['user_id'], ip, 'ALERTA_ATENDIDA', 'exitoso', f'Alerta {alerta_id}')
-    
+    nota = (request.form.get('nota') or '').strip()[:1000]
+
+    registro = alerta.obtener_por_id(alerta_id) if (alerta_id or '').isdigit() else None
+    if not registro:
+        flash('Alerta no encontrada.', 'error')
+    elif not _puede_gestionar(registro['ficha_instructor_id']):
+        flash('Solo el instructor responsable de la ficha puede atender esta alerta.', 'error')
+    elif not nota:
+        flash('Escribe una nota de seguimiento para atender la alerta.', 'warning')
+    else:
+        alerta.atender(registro['id'], nota)
+        auditoria.registrar(session['user_id'], obtener_ip_real(request), 'ALERTA_ATENDIDA', 'exitoso',
+                            f'Alerta {registro["id"]}')
+        flash('Alerta marcada como atendida.', 'success')
     return redirect(url_for('instructor.alertas'))

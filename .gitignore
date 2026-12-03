@@ -1,4 +1,4 @@
-﻿# Entorno y variables secretas
+# Entorno y variables secretas
 .env
 .env.local
 *.pem
@@ -28,3 +28,6 @@ ENV/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Datos locales generados (SQLite, claves)
+instance/

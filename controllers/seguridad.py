@@ -5,8 +5,14 @@ Contiene las funciones centrales para: HMAC, validación de red, anti-duplicado,
 
 import hmac
 import hashlib
+import secrets
 import time
+from collections import defaultdict, deque
 from ipaddress import ip_address, ip_network
+
+from config import Config
+
+ROTACION = Config.QR_ROTACION_SEGUNDOS
 
 
 def generar_codigo_qr(sesion_id, secreto):
@@ -16,7 +22,7 @@ def generar_codigo_qr(sesion_id, secreto):
     
     Formato: {sesion_id}-{periodo}-{firma_hmac_8chars}
     """
-    periodo = int(time.time()) // 30  # Cambia cada 30 segundos
+    periodo = int(time.time()) // ROTACION  # Cambia cada ROTACION segundos
     mensaje = f"{sesion_id}-{periodo}"
     firma = hmac.new(
         secreto.encode(), 
@@ -45,7 +51,7 @@ def verificar_codigo_qr(codigo_recibido, secreto, tolerancia=1):
         firma_recibida = partes[2].strip().upper()
         
         # Verificar que no esté expirado
-        periodo_actual = int(time.time()) // 30
+        periodo_actual = int(time.time()) // ROTACION
         if abs(periodo_actual - periodo_recibido) > tolerancia:
             return None
         
@@ -81,14 +87,38 @@ def misma_subred(ip_instructor, ip_aprendiz, mascara=24):
 
 def obtener_ip_real(request):
     """
-    Obtiene la IP real del cliente, considerando proxies.
+    IP del cliente. NUNCA se confía en X-Forwarded-For enviado por el cliente (se falsifica
+    trivialmente y anularía la validación de subred). Con TRUST_PROXY=true la aplicación
+    usa ProxyFix y request.remote_addr ya contiene la IP real del cliente.
     """
-    # Si hay un proxy inverso (nginx, etc.), la IP real viene en X-Forwarded-For
-    if request.headers.get('X-Forwarded-For'):
-        return request.headers['X-Forwarded-For'].split(',')[0].strip()
-    if request.headers.get('X-Real-Ip'):
-        return request.headers['X-Real-Ip']
-    return request.remote_addr
+    return request.remote_addr or '0.0.0.0'
+
+
+# ---------------------------------------------------------------------------
+# Limitador de intentos en memoria (por clave: IP, IP+documento...)
+# ---------------------------------------------------------------------------
+_intentos = defaultdict(deque)
+
+
+def limitar(clave, maximo, ventana_seg):
+    """Retorna True si se SUPERÓ el límite (hay que bloquear). Registra el intento."""
+    ahora = time.time()
+    cola = _intentos[clave]
+    while cola and ahora - cola[0] > ventana_seg:
+        cola.popleft()
+    if len(cola) >= maximo:
+        return True
+    cola.append(ahora)
+    return False
+
+
+def reiniciar_limites():
+    _intentos.clear()
+
+
+def password_inutilizable():
+    """Hash de una contraseña aleatoria que nadie conoce (cuentas auto-creadas por QR)."""
+    return hash_password(secrets.token_urlsafe(24))
 
 
 def hash_password(password):

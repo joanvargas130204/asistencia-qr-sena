@@ -1,71 +1,55 @@
-# Sistema de Control de Asistencia QR ? SENA
+# Sistema de Control de Asistencia QR · SENA
 
-Sistema web automatizado y seguro para el registro de asistencia presencial y prevenci?n temprana de deserci?n en ambientes de formaci?n del **SENA (Servicio Nacional de Aprendizaje - Regional Huila)**.
+Aplicación web para registrar la asistencia presencial en ambientes de formación del **SENA – Regional Huila** y detectar
+tempranamente la deserción. El instructor proyecta un **QR dinámico firmado con HMAC‑SHA256 que cambia cada 30 s**;
+el aprendiz lo escanea desde el celular y su asistencia queda registrada. Al cerrar la sesión, las inasistencias se
+consolidan automáticamente y se generan **alertas de deserción** (RN‑07).
 
-Implementa un mecanismo **anti-fraude con c?digos QR din?micos criptogr?ficos (HMAC-SHA256)** que rotan cada 30 segundos, geocercado l?gico por subred IP y consolidaci?n autom?tica de inasistencias.
+## Ejecutar en 1 minuto (sin instalar ni configurar base de datos)
 
----
-
-## ?? Documentaci?n de Ingenier?a de Software (00 a 06)
-
-Toda la documentaci?n t?cnica institucional del proyecto est? estructurada bajo el est?ndar oficial SENA ADSO dentro de la carpeta [`docs/`](./docs/):
-
-- **[00 - Gobierno Documental y Git](./docs/00-governance/):** Reglas de documentaci?n, convenciones GitFlow, seguridad de secretos y criterios DoR/DoD.
-- **[01 - Contexto y Alcance](./docs/01-context/):** Problem?tica, justificaci?n institucional, l?mites y glosario del dominio.
-- **[02 - Dominio y Reglas de Negocio](./docs/02-domain/):** Bounded contexts, entidades, invariantes y cat?logo de eventos.
-- **[03 - Producto y Roadmap](./docs/03-product/):** Visi?n del producto, propuesta de valor, roadmap evolutivo y Product Backlog.
-- **[04 - Requisitos e Historias de Usuario](./docs/04-requirements/):** Requisitos funcionales (RF-01 a RF-15), RNF, historias de usuario Gherkin y matriz de trazabilidad.
-- **[05 - Arquitectura y ADRs](./docs/05-architecture/):** Diagramas C4, topolog?a de despliegue, aspectos transversales y decisiones de arquitectura (ADR).
-- **[06 - Datos y Diccionario](./docs/06-data/):** Modelo Entidad-Relaci?n, diccionario de datos de las 8 tablas y migraciones.
-
----
-
-## ?? Puesta en Marcha (Entorno Local)
-
-### 1. Requisitos Previos
-- Python 3.11 o superior.
-- Conectividad a internet (para sincronizaci?n con TiDB Cloud Serverless sobre TLS).
-
-### 2. Instalaci?n de Dependencias
 ```bash
-pip install Flask mysql-connector-python "qrcode[pil]" Werkzeug python-dotenv certifi openpyxl
+pip install -r requirements.txt
+python app.py            # http://localhost:5000
 ```
 
-### 3. Configuraci?n de Variables de Entorno
-Crea un archivo `.env` en la ra?z del proyecto tomando como plantilla `.env.example`:
-```ini
-FLASK_DEBUG=True
-SECRET_KEY=clave-secreta-desarrollo-sena
-QR_HMAC_SECRET=clave-secreta-hmac-antifraude
+Sin variables `MYSQL_*` el sistema crea una base **SQLite local** (`instance/asistencia.sqlite3`) con datos de demostración
+(1 admin, 2 instructores, 1 ficha, 11 aprendices y 8 sesiones de historial).
 
-MYSQL_HOST=gateway01.us-east-1.prod.aws.tidbcloud.com
-MYSQL_PORT=4000
-MYSQL_USER=tu_usuario
-MYSQL_PASSWORD=tu_contrase?a
-MYSQL_DB=asistencia_qr
-```
-
-### 4. Inicializar y Verificar Base de Datos
-```bash
-# Probar conexi?n con pool de conexiones
-python test_db.py
-
-# Verificar que todas las plantillas Jinja2 compilen
-python test_templates.py
-```
-
-### 5. Iniciar Servidor de Desarrollo
-```bash
-python app.py
-```
-Abre tu navegador en `http://localhost:5000`.
-
----
-
-## ?? Credenciales de Prueba Precargadas
-
-| Rol | Documento | Contrase?a | Vista Principal |
+| Rol | Documento | Contraseña | Entra a |
 |---|---|---|---|
-| **Administrador** | `1075000001` | `sena2026` | Panel de Administraci?n (`/admin/panel`) |
-| **Instructor** | `1075000002` | `sena2026` | Generador de Sesi?n QR (`/instructor/sesion`) |
-| **Aprendiz** | `1075342198` | `sena2026` | Escaneo de Asistencia (`/aprendiz/escanear`) |
+| Administrador | `1075000001` | `sena2026` | `/admin/panel` |
+| Instructor | `1075000002` | `sena2026` | `/instructor/sesion` |
+| Aprendiz | `1075342198` | `sena2026` | `/aprendiz/historial` |
+
+> Flujo de demo: entra como instructor → *Iniciar sesión de asistencia* → abre en el celular (o en otra ventana) el enlace
+> del QR → registra con una cédula → mira la lista en vivo → *Cerrar ventana* → revisa *Alertas* e *Historial*.
+> Los aprendices **no necesitan cuenta** para registrar asistencia.
+
+## Producción (TiDB Cloud / MySQL + Render)
+
+1. Copia `.env.example` a `.env` y define `SECRET_KEY`, `QR_HMAC_SECRET` y las variables `MYSQL_*`.
+2. `python init_db.py` crea el esquema y los datos iniciales en MySQL/TiDB.
+3. `gunicorn app:app` (ya incluido `Procfile`). Detrás de un proxy activa `TRUST_PROXY=True`, y con HTTPS `SESSION_COOKIE_SECURE=True`.
+4. Chequeo de salud: `GET /salud`.
+
+## Pruebas
+
+```bash
+pip install -r requirements-dev.txt && playwright install chromium
+python -m pytest tests -q            # 26 pruebas de API, reglas de negocio y seguridad
+python tests/e2e_navegador.py        # 27 pasos en un navegador real (Chromium) + capturas
+```
+
+## Seguridad implementada
+
+- QR con HMAC‑SHA256, ventana de 30 s (+1 de tolerancia), comparación en tiempo constante.
+- Protección **CSRF** en todos los POST, cabeceras de seguridad, cookies `HttpOnly`/`SameSite`.
+- Contraseñas con hash (scrypt/werkzeug), sesión regenerada al entrar, **límite de intentos** en login y registro.
+- Cédulas de instructores/administradores no pueden usarse para registrar asistencia; registrar asistencia **no inicia sesión**.
+- Un instructor solo corrige registros y atiende alertas de sus propias sesiones/fichas; entradas validadas por lista blanca.
+- Escape de HTML en la lista en vivo (XSS), neutralización de fórmulas en el Excel exportado, sin *open redirect*.
+- `X-Forwarded-For` ya no se acepta del cliente (anulaba la validación de subred).
+
+## Documentación
+
+Documentos de ingeniería en [`docs/`](./docs/) (00 gobierno · 01 contexto · 02 dominio · 03 producto · 04 requisitos · 05 arquitectura · 06 datos).

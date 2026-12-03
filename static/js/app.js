@@ -4,6 +4,49 @@
  */
 
 /* ============================================================
+   SEGURIDAD — CSRF y escape de HTML
+============================================================ */
+function escapeHtml(valor) {
+    return String(valor ?? '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+}
+
+function csrfToken() {
+    const m = document.querySelector('meta[name="csrf-token"]');
+    return m ? m.content : '';
+}
+
+// Todo fetch() no seguro al mismo origen lleva automáticamente el token CSRF
+(function () {
+    const fetchOriginal = window.fetch;
+    window.fetch = function (input, init) {
+        init = init || {};
+        const metodo = (init.method || (input && input.method) || 'GET').toUpperCase();
+        if (!['GET', 'HEAD', 'OPTIONS'].includes(metodo)) {
+            const headers = new Headers(init.headers || {});
+            if (!headers.has('X-CSRF-Token')) headers.set('X-CSRF-Token', csrfToken());
+            init.headers = headers;
+        }
+        init.credentials = init.credentials || 'same-origin';
+        return fetchOriginal.call(this, input, init);
+    };
+})();
+
+// Todo <form method="post"> recibe su campo csrf_token oculto
+document.addEventListener('DOMContentLoaded', () => {
+    document.querySelectorAll('form').forEach(f => {
+        if ((f.getAttribute('method') || 'get').toLowerCase() !== 'post') return;
+        if (f.querySelector('input[name="csrf_token"]')) return;
+        const i = document.createElement('input');
+        i.type = 'hidden';
+        i.name = 'csrf_token';
+        i.value = csrfToken();
+        f.appendChild(i);
+    });
+});
+
+/* ============================================================
    TOASTS — Notificaciones flotantes
 ============================================================ */
 function showToast(msg, tipo = 'success') {
@@ -15,7 +58,7 @@ function showToast(msg, tipo = 'success') {
     const iconPath = tipo === 'error'
         ? '<path d="M18 6L6 18M6 6l12 12" stroke="#fff" fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>'
         : '<path d="M20 6L9 17l-5-5" stroke="#fff" fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>';
-    t.innerHTML = `<span class="${iconClass}"><svg class="icon" viewBox="0 0 24 24">${iconPath}</svg></span><span>${msg}</span>`;
+    t.innerHTML = `<span class="${iconClass}"><svg class="icon" viewBox="0 0 24 24">${iconPath}</svg></span><span>${escapeHtml(msg)}</span>`;
     stack.appendChild(t);
     setTimeout(() => {
         t.style.opacity = '0';
@@ -252,8 +295,8 @@ function initQrPolling() {
         updateTimerDisplay();
 
         if (qrCountdown <= 0) {
-            fetchNuevoQr();
             qrCountdown = 30;
+            fetchNuevoQr();
         }
     }, 1000);
 
@@ -279,6 +322,17 @@ function initQrPolling() {
                 }
                 if (data.codigo && qrCodigo) {
                     qrCodigo.textContent = data.codigo;
+                }
+                // Sincroniza la cuenta regresiva con el cambio real de período del servidor
+                if (data.expira_en) {
+                    qrCountdown = data.expira_en;
+                    updateTimerDisplay();
+                    const anillo = document.querySelector('.qr-ring-prog');
+                    if (anillo) {   // el anillo avanza al mismo ritmo que el cambio real del código
+                        anillo.style.animation = 'none';
+                        void anillo.getBoundingClientRect();
+                        anillo.style.animation = `qrRing 30s linear ${-(30 - data.expira_en)}s infinite`;
+                    }
                 }
             })
             .catch(err => console.error('Error al actualizar QR:', err));
@@ -334,15 +388,15 @@ function initRegistrosPolling() {
                     const isNew = i >= registrosAnteriores && registrosAnteriores > 0;
                     return `
                         <div class="attend-row ${isNew ? 'new' : ''}">
-                            <div class="mini-avatar">${r.iniciales}</div>
+                            <div class="mini-avatar">${escapeHtml(r.iniciales)}</div>
                             <div class="info">
-                                <div class="name">${r.nombre}</div>
-                                <div class="doc">CC ${r.documento}</div>
+                                <div class="name">${escapeHtml(r.nombre)}</div>
+                                <div class="doc">CC ${escapeHtml(r.documento)}</div>
                             </div>
                             <span class="badge badge-${r.estado === 'corregido' ? 'warning' : 'success'}">
                                 <span class="dot"></span>${r.estado === 'corregido' ? 'Corregido' : 'A tiempo'}
                             </span>
-                            <span class="time">${r.hora}</span>
+                            <span class="time">${escapeHtml(r.hora)}</span>
                         </div>
                     `;
                 }).join('');

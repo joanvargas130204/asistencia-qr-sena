@@ -1,14 +1,18 @@
 """
 Controlador del Aprendiz — Flujo de registro de asistencia con ingreso de cédula, nombres completos y validación anti-fraude.
 """
+import re
 from flask import Blueprint, request, render_template, session, jsonify
 from datetime import datetime, date
 from controllers.auth_controller import requiere_rol
 from models import ficha, sesion as modelo_sesion, asistencia, auditoria, usuario
-from controllers.seguridad import verificar_codigo_qr, misma_subred, obtener_ip_real, hash_password
+from controllers.seguridad import verificar_codigo_qr, misma_subred, obtener_ip_real, limitar, password_inutilizable
 from config import Config
 
 aprendiz_bp = Blueprint('aprendiz', __name__)
+
+PATRON_DOCUMENTO = re.compile(r'^\d{5,15}$')
+PATRON_NOMBRE = re.compile(r"^[A-Za-zÁÉÍÓÚÜÑáéíóúüñ][A-Za-zÁÉÍÓÚÜÑáéíóúüñ .'-]{2,99}$")
 
 
 @aprendiz_bp.route('/aprendiz/escanear')
@@ -24,20 +28,17 @@ def escanear():
 @aprendiz_bp.route('/aprendiz/buscar-documento/<doc>')
 def buscar_documento(doc):
     """
-    API de conveniencia: si el aprendiz ya existe en el sistema,
-    autocompleta sus nombres completos al digitar la cédula.
+    Conveniencia: autocompleta el nombre si el documento ya es de un aprendiz activo.
+    Limitado por IP para dificultar la enumeración de documentos; nunca expone otros roles.
     """
-    documento_limpio = doc.strip()
-    if not documento_limpio:
+    if limitar(f'buscar:{obtener_ip_real(request)}', 20, 60):
+        return jsonify({'encontrado': False, 'limitado': True}), 429
+    documento = doc.strip()
+    if not PATRON_DOCUMENTO.match(documento):
         return jsonify({'encontrado': False})
-        
-    user = usuario.obtener_por_documento(documento_limpio)
-    if user:
-        return jsonify({
-            'encontrado': True,
-            'nombre': user.get('nombre', ''),
-            'rol': user.get('rol', '')
-        })
+    user = usuario.obtener_por_documento(documento)
+    if user and user.get('rol') == 'aprendiz' and user.get('estado') == 'activo':
+        return jsonify({'encontrado': True, 'nombre': user.get('nombre', '')})
     return jsonify({'encontrado': False})
 
 
@@ -56,7 +57,7 @@ def confirmar():
     6. Validar que no se duplique la asistencia en la misma sesión.
     7. Registrar asistencia en la tabla 'asistencias' (hora, fecha, IP).
     8. Registrar trazabilidad completa en 'auditoria'.
-    9. Autenticar la sesión en el navegador del aprendiz.
+    9. No inicia sesión automáticamente (la cédula no prueba identidad).
     """
     datos = request.get_json(silent=True) if request.is_json else request.form
     if not datos:
@@ -69,12 +70,14 @@ def confirmar():
     # Validaciones iniciales de campos
     if not codigo:
         return jsonify({'exito': False, 'mensaje': 'El código de sesión es obligatorio.', 'datos': {}}), 400
-    if not documento:
-        return jsonify({'exito': False, 'mensaje': 'Por favor ingresa tu número de documento o cédula.', 'datos': {}}), 400
-    if not nombre or len(nombre) < 3:
-        return jsonify({'exito': False, 'mensaje': 'Por favor ingresa tus nombres y apellidos completos.', 'datos': {}}), 400
+    if not PATRON_DOCUMENTO.match(documento):
+        return jsonify({'exito': False, 'mensaje': 'El documento debe tener solo números (entre 5 y 15 dígitos).', 'datos': {}}), 400
+    if not PATRON_NOMBRE.match(nombre):
+        return jsonify({'exito': False, 'mensaje': 'Ingresa tus nombres y apellidos completos (solo letras).', 'datos': {}}), 400
 
     client_ip = obtener_ip_real(request)
+    if limitar(f'confirmar:{client_ip}', 30, 60) or limitar(f'confirmar-doc:{documento}', 6, 60):
+        return jsonify({'exito': False, 'mensaje': 'Demasiados intentos. Espera un minuto e inténtalo de nuevo.', 'datos': {}}), 429
 
     # PASO 1: Verificar código QR con HMAC y tolerancia de rotación
     sesion_id = verificar_codigo_qr(codigo, Config.QR_HMAC_SECRET, Config.QR_TOLERANCIA_PERIODOS)
@@ -111,23 +114,26 @@ def confirmar():
     # PASO 4: Buscar o auto-registrar al aprendiz en 'usuarios'
     user = usuario.obtener_por_documento(documento)
     if not user:
-        # Nuevo aprendiz: crearlo con rol aprendiz y contraseña estándar sena2026
-        pwd_hash = hash_password('sena2026')
+        # Cuenta nueva con contraseña aleatoria desconocida: el aprendiz puede registrar asistencia
+        # sin cuenta, y un administrador le asigna contraseña si necesita ver su historial.
         nuevo_id = usuario.crear(
             nombre=nombre,
             documento=documento,
-            password_hash=pwd_hash,
+            password_hash=password_inutilizable(),
             rol='aprendiz',
             centro='Centro de la Industria, la Empresa y los Servicios - Neiva',
             estado='activo'
         )
         user = usuario.obtener_por_id(nuevo_id)
         auditoria.registrar(user['id'], client_ip, 'USUARIO_CREADO', 'exitoso', f'Auto-registro aprendiz: {nombre} (CC {documento})')
-    else:
-        # Si ya existe y escribió un nombre más completo o corregido, actualizarlo
-        if nombre and len(nombre) >= len(user.get('nombre', '')) and user.get('nombre') != nombre:
-            usuario.actualizar(user['id'], {'nombre': nombre})
-            user['nombre'] = nombre
+    elif user.get('rol') != 'aprendiz' or user.get('estado') != 'activo':
+        # Evita suplantar cuentas de instructores/administradores o aprendices desactivados
+        auditoria.registrar(user['id'], client_ip, 'INTENTO_REGISTRO', 'fallido', f'Documento {documento} no habilitado ({user.get("rol")}/{user.get("estado")})')
+        return jsonify({
+            'exito': False,
+            'mensaje': 'Este documento no está habilitado para registrar asistencia como aprendiz.',
+            'datos': {}
+        })
 
     aprendiz_id = user['id']
     ficha_id = sesion_obj['ficha_id']
@@ -147,15 +153,12 @@ def confirmar():
         })
 
     # PASO 7: Guardar el registro de asistencia en la base de datos
-    asistencia.registrar(sesion_id, aprendiz_id, client_ip)
+    if asistencia.registrar(sesion_id, aprendiz_id, client_ip) is None:
+        return jsonify({'exito': False, 'mensaje': f'Ya registraste tu asistencia para esta sesión hoy, {user["nombre"]}.', 'datos': {}})
     auditoria.registrar(aprendiz_id, client_ip, 'ASISTENCIA_REGISTRADA', 'exitoso', f'Sesión {sesion_id}, Ficha {ficha_id}')
 
-    # PASO 8: Iniciar sesión en el navegador del aprendiz para su conveniencia
-    session['user_id'] = user['id']
-    session['rol'] = 'aprendiz'
-    session['nombre'] = user['nombre']
-    session['documento'] = user['documento']
-    session['iniciales'] = ''.join([n[0] for n in user['nombre'].split()[:2]]).upper()
+    # PASO 8: (sin inicio de sesión automático) Escribir una cédula NO prueba identidad;
+    # iniciar sesión por ese medio permitiría ver el historial de otra persona.
 
     # PASO 9: Obtener datos de la ficha para la pantalla de éxito
     ficha_obj = ficha.obtener_por_id(ficha_id)

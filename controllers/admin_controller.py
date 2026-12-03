@@ -7,6 +7,13 @@ from models import usuario, auditoria, ficha
 from models.dashboard import obtener_metricas_admin
 from models.db import ejecutar_consulta
 from controllers.seguridad import hash_password, obtener_ip_real
+import re
+
+ROLES = ('admin', 'instructor', 'aprendiz')
+ESTADOS_USUARIO = ('activo', 'desactivado')
+ESTADOS_FICHA = ('activa', 'suspendida', 'finalizada', 'archivada')
+PATRON_DOC = re.compile(r'^\d{5,15}$')
+CLAVES_CONFIG = {'qr_rotacion_segundos': (5, 300), 'umbral_alerta_moderada': (1, 100), 'umbral_alerta_alta': (1, 20)}
 
 admin_bp = Blueprint('admin', __name__)
 
@@ -75,22 +82,31 @@ def panel():
 @requiere_rol('admin')
 def crear_usuario():
     """Crea un nuevo usuario en el sistema con validaciones."""
-    nombre = (request.form.get('nombre') or '').strip()
+    nombre = (request.form.get('nombre') or '').strip()[:100]
     documento = (request.form.get('documento') or '').strip()
-    password = (request.form.get('password') or 'sena2026').strip()
+    password = (request.form.get('password') or '').strip()
     rol = request.form.get('rol', 'instructor')
-    centro = (request.form.get('centro') or 'Centro de la Industria, la Empresa y los Servicios - Neiva').strip()
+    centro = (request.form.get('centro') or 'Centro de la Industria, la Empresa y los Servicios - Neiva').strip()[:100]
     estado = request.form.get('estado', 'activo')
-    
+
     if not nombre or not documento:
         flash('Nombre y documento son obligatorios para crear el usuario.', 'error')
         return redirect(url_for('admin.panel', tab='usuarios'))
-        
+    if not PATRON_DOC.match(documento):
+        flash('El documento debe contener solo números (5 a 15 dígitos).', 'error')
+        return redirect(url_for('admin.panel', tab='usuarios'))
+    if rol not in ROLES or estado not in ESTADOS_USUARIO:
+        flash('Rol o estado no válido.', 'error')
+        return redirect(url_for('admin.panel', tab='usuarios'))
+    if len(password) < 8:
+        flash('La contraseña es obligatoria y debe tener al menos 8 caracteres.', 'error')
+        return redirect(url_for('admin.panel', tab='usuarios'))
+
     existente = usuario.obtener_por_documento(documento)
     if existente:
         flash(f'Ya existe un usuario registrado con el documento CC {documento}.', 'warning')
         return redirect(url_for('admin.panel', tab='usuarios'))
-    
+
     pwd_hash = hash_password(password)
     usuario.crear(nombre, documento, pwd_hash, rol, centro, estado)
     
@@ -112,26 +128,51 @@ def editar_usuario(id):
     estado = request.form.get('estado')
     password_nuevo = (request.form.get('password') or '').strip()
     
+    objetivo = usuario.obtener_por_id(id)
+    if not objetivo:
+        flash('Usuario no encontrado.', 'error')
+        return redirect(url_for('admin.panel', tab='usuarios'))
+
     datos = {}
     if nombre:
-        datos['nombre'] = nombre
-    if documento:
+        datos['nombre'] = nombre[:100]
+    if documento and documento != objetivo['documento']:
+        if not PATRON_DOC.match(documento):
+            flash('El documento debe contener solo números (5 a 15 dígitos).', 'error')
+            return redirect(url_for('admin.panel', tab='usuarios'))
+        if usuario.obtener_por_documento(documento):
+            flash(f'Ya existe otro usuario con el documento {documento}.', 'warning')
+            return redirect(url_for('admin.panel', tab='usuarios'))
         datos['documento'] = documento
     if rol:
+        if rol not in ROLES:
+            flash('Rol no válido.', 'error')
+            return redirect(url_for('admin.panel', tab='usuarios'))
         datos['rol'] = rol
     if centro:
-        datos['centro'] = centro
+        datos['centro'] = centro[:100]
     if estado:
+        if estado not in ESTADOS_USUARIO:
+            flash('Estado no válido.', 'error')
+            return redirect(url_for('admin.panel', tab='usuarios'))
         datos['estado'] = estado
     if password_nuevo:
+        if len(password_nuevo) < 8:
+            flash('La nueva contraseña debe tener al menos 8 caracteres.', 'error')
+            return redirect(url_for('admin.panel', tab='usuarios'))
         datos['password'] = password_nuevo
-    
+
+    # Un administrador no puede quitarse a sí mismo el acceso (evita dejar el sistema sin admin)
+    if id == session['user_id'] and (datos.get('rol', 'admin') != 'admin' or datos.get('estado', 'activo') != 'activo'):
+        flash('No puedes cambiar tu propio rol ni desactivar tu propia cuenta.', 'error')
+        return redirect(url_for('admin.panel', tab='usuarios'))
+
     if datos:
         usuario.actualizar(id, datos)
-        ip = obtener_ip_real(request)
-        auditoria.registrar(session['user_id'], ip, 'USUARIO_EDITADO', 'exitoso', f'Usuario ID {id} actualizado.')
+        detalle = f'Usuario ID {id} actualizado ({", ".join(k for k in datos if k != "password")}{", contraseña" if "password" in datos else ""}).'
+        auditoria.registrar(session['user_id'], obtener_ip_real(request), 'USUARIO_EDITADO', 'exitoso', detalle)
         flash('Usuario actualizado correctamente.', 'success')
-    
+
     return redirect(url_for('admin.panel', tab='usuarios'))
 
 
@@ -159,16 +200,19 @@ def api_auditoria():
 @requiere_rol('admin')
 def guardar_config():
     """Guarda la configuración del sistema."""
-    for clave in request.form:
-        if clave not in ['csrf_token', 'tab']:
-            valor = request.form.get(clave)
-            ejecutar_consulta(
-                "UPDATE configuracion SET valor = %s WHERE clave = %s",
-                (valor, clave), commit=True
-            )
-    
+    cambios = []
+    for clave, (minimo, maximo) in CLAVES_CONFIG.items():
+        valor = (request.form.get(clave) or '').strip()
+        if valor == '':
+            continue
+        if not valor.isdigit() or not (minimo <= int(valor) <= maximo):
+            flash(f'Valor no válido para "{clave}": debe ser un número entre {minimo} y {maximo}.', 'error')
+            return redirect(url_for('admin.panel', tab='config'))
+        ejecutar_consulta("UPDATE configuracion SET valor = %s WHERE clave = %s", (valor, clave), commit=True)
+        cambios.append(f'{clave}={valor}')
+
     ip = obtener_ip_real(request)
-    auditoria.registrar(session['user_id'], ip, 'CONFIG_ACTUALIZADA', 'exitoso', 'Parámetros del sistema modificados')
+    auditoria.registrar(session['user_id'], ip, 'CONFIG_ACTUALIZADA', 'exitoso', 'Parámetros modificados: ' + (', '.join(cambios) or 'sin cambios'))
     
     flash('Configuración guardada correctamente.', 'success')
     return redirect(url_for('admin.panel', tab='config'))
@@ -191,13 +235,22 @@ def crear_ficha():
         flash('Número de ficha, programa e instructor responsable son obligatorios.', 'error')
         return redirect(url_for('admin.panel', tab='fichas'))
         
+    instructor = usuario.obtener_por_id(instructor_id) if (instructor_id or '').isdigit() else None
+    if not instructor or instructor['rol'] != 'instructor' or instructor['estado'] != 'activo':
+        flash('El responsable debe ser un instructor activo.', 'error')
+        return redirect(url_for('admin.panel', tab='fichas'))
+    if not numero.isdigit():
+        flash('El número de ficha debe contener solo dígitos.', 'error')
+        return redirect(url_for('admin.panel', tab='fichas'))
+
     try:
-        ficha.crear(numero, programa, sede, instructor_id)
+        ficha.crear(numero[:20], programa[:150], sede[:100], instructor['id'])
         ip = obtener_ip_real(request)
         auditoria.registrar(session['user_id'], ip, 'FICHA_CREADA', 'exitoso', f'Ficha {numero} — {programa}')
         flash(f'Ficha {numero} creada exitosamente.', 'success')
     except Exception as e:
-        flash(f'Error al crear ficha (puede que ya exista el número {numero}): {str(e)}', 'error')
+        app_log = __import__('logging').getLogger(__name__); app_log.warning('crear_ficha: %s', e)
+        flash(f'No se pudo crear la ficha (¿ya existe el número {numero}?).', 'error')
         
     return redirect(url_for('admin.panel', tab='fichas'))
 
@@ -209,7 +262,8 @@ def cambiar_estado_ficha():
     ficha_id = request.form.get('ficha_id')
     nuevo_estado = request.form.get('estado')
     
-    if not ficha_id or not nuevo_estado:
+    if not (ficha_id or '').isdigit() or nuevo_estado not in ESTADOS_FICHA or not ficha.obtener_por_id(ficha_id):
+        flash('Ficha o estado no válido.', 'error')
         return redirect(url_for('admin.panel', tab='fichas'))
         
     datos = {'estado': nuevo_estado}

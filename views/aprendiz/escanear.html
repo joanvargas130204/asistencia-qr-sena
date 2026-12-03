@@ -112,6 +112,9 @@
 </div>
 
 <!-- Botón logout flotante si está logueado -->
+{% if usuario_actual and usuario_actual.rol == 'aprendiz' %}
+<a href="{{ url_for('aprendiz.historial') }}" class="theme-toggle" style="left:auto;right:96px;"><span>Mi historial</span></a>
+{% endif %}
 {% if usuario_actual %}
 <a href="{{ url_for('auth.logout') }}" class="theme-toggle" style="left:auto;right:20px;">
     <svg class="icon" style="width:14px;height:14px"><use href="#ic-logout"/></svg>
@@ -292,17 +295,13 @@
             return;
         }
 
-        // Recordar datos localmente para agilidad en futuras asistencias
-        localStorage.setItem('sena_aprendiz_doc', documento);
-        localStorage.setItem('sena_aprendiz_nombre', nombre);
-
         btn.disabled = true;
         btn.textContent = 'Registrando asistencia...';
 
         try {
             const resp = await fetch("{{ url_for('aprendiz.confirmar') }}", {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken() },
                 body: JSON.stringify({
                     codigo: codigo,
                     documento: documento,
@@ -315,14 +314,19 @@
             document.getElementById('view-form').style.display = 'none';
 
             if (data.exito) {
+                // Recordar datos SOLO si el servidor los aceptó (agiliza futuras asistencias)
+                try {
+                    localStorage.setItem('sena_aprendiz_doc', documento);
+                    localStorage.setItem('sena_aprendiz_nombre', (data.datos && data.datos.nombre) || nombre);
+                } catch (e) { /* almacenamiento no disponible */ }
                 document.getElementById('view-success').style.display = 'block';
                 if (data.datos) {
                     document.getElementById('result-detail').innerHTML = `
-                        <div><span>Aprendiz</span><span>${data.datos.nombre || ''}</span></div>
-                        <div><span>Documento</span><span>CC ${data.datos.documento || ''}</span></div>
-                        <div><span>Ficha</span><span>${data.datos.ficha || ''}</span></div>
-                        <div><span>Fecha</span><span>${data.datos.fecha || ''}</span></div>
-                        <div><span>Hora</span><span>${data.datos.hora || ''}</span></div>
+                        <div><span>Aprendiz</span><span>${escapeHtml(data.datos.nombre)}</span></div>
+                        <div><span>Documento</span><span>CC ${escapeHtml(data.datos.documento)}</span></div>
+                        <div><span>Ficha</span><span>${escapeHtml(data.datos.ficha)}</span></div>
+                        <div><span>Fecha</span><span>${escapeHtml(data.datos.fecha)}</span></div>
+                        <div><span>Hora</span><span>${escapeHtml(data.datos.hora)}</span></div>
                     `;
                 }
                 showToast('¡Asistencia registrada correctamente!');

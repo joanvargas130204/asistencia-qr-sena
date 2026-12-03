@@ -31,6 +31,8 @@ def actualizar(id, datos):
     campos = []
     params = []
     for k, v in datos.items():
+        if k not in {'programa', 'sede', 'instructor_id', 'estado', 'fecha_cierre', 'fecha_apertura'}:
+            raise ValueError(f'Campo no permitido: {k}')
         campos.append(f"{k} = %s")
         params.append(v)
     params.append(id)

@@ -1,8 +1,39 @@
 """
 Modelo de Asistencia — Registros de asistencia con medidas anti-fraude.
 """
-from models.db import ejecutar_consulta
-from datetime import datetime
+from models.db import ejecutar_consulta, IntegrityError
+from datetime import datetime, date, time as dtime, timedelta
+
+
+def formatear_hora(hr):
+    """Devuelve 'hh:mm am/pm' para timedelta (MySQL), time o 'HH:MM:SS' (SQLite). '—' si no hay."""
+    if hr is None or hr == '':
+        return '—'
+    if isinstance(hr, timedelta):
+        total = int(hr.total_seconds())
+        h, m = total // 3600, (total % 3600) // 60
+    elif isinstance(hr, dtime):
+        h, m = hr.hour, hr.minute
+    else:
+        try:
+            h, m = (int(x) for x in str(hr).split(':')[:2])
+        except ValueError:
+            return str(hr)
+    ampm = 'am' if h < 12 else 'pm'
+    h12 = h % 12 or 12
+    return f"{h12:02d}:{m:02d} {ampm}"
+
+
+def formatear_fecha(fec):
+    """Devuelve dd/mm/aaaa para date o 'AAAA-MM-DD'."""
+    if isinstance(fec, (date, datetime)):
+        return fec.strftime('%d/%m/%Y')
+    if fec:
+        try:
+            return datetime.strptime(str(fec)[:10], '%Y-%m-%d').strftime('%d/%m/%Y')
+        except ValueError:
+            return str(fec)
+    return '—'
 
 
 def registrar(sesion_id, aprendiz_id, ip_registro=None):
@@ -15,7 +46,10 @@ def registrar(sesion_id, aprendiz_id, ip_registro=None):
         INSERT INTO asistencias (sesion_id, aprendiz_id, hora_registro, ip_registro, estado)
         VALUES (%s, %s, %s, %s, 'presente')
     """
-    return ejecutar_consulta(query, (sesion_id, aprendiz_id, hora, ip_registro), commit=True)
+    try:
+        return ejecutar_consulta(query, (sesion_id, aprendiz_id, hora, ip_registro), commit=True)
+    except IntegrityError:
+        return None  # ya existía (doble envío simultáneo): la restricción UNIQUE lo impidió
 
 
 def obtener_por_sesion(sesion_id):
@@ -35,13 +69,7 @@ def obtener_por_sesion(sesion_id):
         nombre = r['nombre']
         partes = nombre.split()
         iniciales = ''.join([p[0] for p in partes[:2]]).upper()
-        hora = str(r['hora_registro']) if r['hora_registro'] else '--:--'
-        # Convertir timedelta a string si es necesario
-        if hasattr(r['hora_registro'], 'total_seconds'):
-            total_s = int(r['hora_registro'].total_seconds())
-            h, m = divmod(total_s, 3600)
-            m, s = divmod(m, 60)
-            hora = f"{h}:{m:02d} {'am' if h < 12 else 'pm'}"
+        hora = formatear_hora(r['hora_registro'])
         
         resultado.append({
             'nombre': nombre,
@@ -135,30 +163,22 @@ def obtener_historial(instructor_id=None, ficha_id=None, fecha_inicio=None, fech
         partes = nombre.split()
         r['iniciales'] = ''.join([p[0] for p in partes[:2]]).upper() if partes else 'AP'
         
-        # Formato amigable de hora
-        hr = r.get('hora_registro')
-        if hasattr(hr, 'total_seconds'):
-            total_s = int(hr.total_seconds())
-            h, m = divmod(total_s, 3600)
-            m, s = divmod(m, 60)
-            ampm = 'am' if h < 12 else 'pm'
-            h12 = h if (1 <= h <= 12) else (h - 12 if h > 12 else 12)
-            r['hora_formateada'] = f"{h12:02d}:{m:02d} {ampm}"
-        elif hr:
-            r['hora_formateada'] = str(hr)
-        else:
-            r['hora_formateada'] = '—'
-            
-        # Formato de fecha
-        fec = r.get('fecha')
-        if hasattr(fec, 'strftime'):
-            r['fecha_formateada'] = fec.strftime('%d/%m/%Y')
-        elif fec:
-            r['fecha_formateada'] = str(fec)
-        else:
-            r['fecha_formateada'] = '—'
+        r['hora_formateada'] = formatear_hora(r.get('hora_registro'))
+        r['fecha_formateada'] = formatear_fecha(r.get('fecha'))
             
     return {'registros': registros, 'total': total}
+
+
+def obtener_por_id(asistencia_id):
+    """Registro con datos de su sesión y ficha (para verificar propiedad antes de corregir)."""
+    query = """
+        SELECT a.*, s.instructor_id AS sesion_instructor_id, f.instructor_id AS ficha_instructor_id, s.ficha_id
+        FROM asistencias a
+        JOIN sesiones s ON a.sesion_id = s.id
+        JOIN fichas f ON s.ficha_id = f.id
+        WHERE a.id = %s
+    """
+    return ejecutar_consulta(query, (asistencia_id,), fetchone=True)
 
 
 def corregir(asistencia_id, nuevo_estado, motivo=None):
@@ -248,26 +268,8 @@ def obtener_historial_aprendiz(aprendiz_id):
     """
     registros = ejecutar_consulta(query, (aprendiz_id,), fetchall=True) or []
     for r in registros:
-        hr = r.get('hora_registro')
-        if hasattr(hr, 'total_seconds'):
-            total_s = int(hr.total_seconds())
-            h, m = divmod(total_s, 3600)
-            m, s = divmod(m, 60)
-            ampm = 'am' if h < 12 else 'pm'
-            h12 = h if (1 <= h <= 12) else (h - 12 if h > 12 else 12)
-            r['hora_formateada'] = f"{h12:02d}:{m:02d} {ampm}"
-        elif hr:
-            r['hora_formateada'] = str(hr)
-        else:
-            r['hora_formateada'] = '—'
-            
-        fec = r.get('fecha')
-        if hasattr(fec, 'strftime'):
-            r['fecha_formateada'] = fec.strftime('%d/%m/%Y')
-        elif fec:
-            r['fecha_formateada'] = str(fec)
-        else:
-            r['fecha_formateada'] = '—'
+        r['hora_formateada'] = formatear_hora(r.get('hora_registro'))
+        r['fecha_formateada'] = formatear_fecha(r.get('fecha'))
             
     return registros
 

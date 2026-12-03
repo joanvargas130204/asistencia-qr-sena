@@ -40,6 +40,9 @@
         {% endif %}
 
         <div class="nav-section">Cuenta</div>
+        <button type="button" id="theme-toggle-btn" class="nav-item" style="width:100%;background:none;border:0;text-align:left;font:inherit;cursor:pointer;">
+            <svg class="theme-icon"><use href="#ic-moon"/></svg><span class="theme-label">Modo oscuro</span>
+        </button>
         <a href="{{ url_for('auth.logout') }}" class="nav-item" style="text-decoration: none;">
             <svg><use href="#ic-logout"/></svg><span>Cerrar sesión</span>
         </a>

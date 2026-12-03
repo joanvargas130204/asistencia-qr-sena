@@ -57,9 +57,12 @@ def actualizar(id, datos):
     if not datos:
         return False
         
+    PERMITIDOS = {'nombre', 'documento', 'rol', 'centro', 'estado', 'password'}
     campos = []
     params = []
     for key, value in datos.items():
+        if key not in PERMITIDOS:
+            raise ValueError(f'Campo no permitido: {key}')
         if key == 'password':
             campos.append("password_hash = %s")
             params.append(generate_password_hash(value))

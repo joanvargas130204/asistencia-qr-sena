@@ -2,8 +2,8 @@ USE asistencia_qr;
 
 -- Hash of 'sena2026' using werkzeug's generate_password_hash('sena2026')
 -- En Python: from werkzeug.security import generate_password_hash; generate_password_hash('sena2026')
--- Resultado precomputado:
-SET @password = 'scrypt:32768:8:1$K5FqjSxk9R$81d4b64f9f74a00888df546df0e61d82f7c00e6a1005fbc358beaf2535efcfcc87af9f4b642e078cba0c9b634cc3f5de019e09d17d057790b9b3cc180bb29d93';
+-- Hash regenerado y verificado con check_password_hash (usuarios de demo, contraseña: sena2026)
+SET @password = 'scrypt:32768:8:1$a4OhGT0WWWcWZp9A$6872a2f1b9f90fb62733071b2c2762f7467be37ddefceca30b1d5349f8f6ee4a62321868afa0e8e923f970f477e6b2405e60c1bec923563bee7af12dfa0b7955';
 
 -- Usuarios (Administrador y Instructores)
 INSERT INTO usuarios (nombre, documento, password_hash, rol, centro, estado) VALUES
