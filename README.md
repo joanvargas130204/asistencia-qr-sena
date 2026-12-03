@@ -53,3 +53,10 @@ python tests/e2e_navegador.py        # 27 pasos en un navegador real (Chromium) 
 ## Documentación
 
 Documentos de ingeniería en [`docs/`](./docs/) (00 gobierno · 01 contexto · 02 dominio · 03 producto · 04 requisitos · 05 arquitectura · 06 datos).
+
+## Ver la página en línea (GitHub Codespaces)
+
+1. En GitHub abre el repositorio, pulsa **Code → Codespaces → Create codespace on main**.
+2. Espera 1–2 minutos: se instala todo y la aplicación arranca sola.
+3. Se abre una pestaña con la página (o abre la pestaña **Ports** y pulsa el enlace del puerto 5000).
+4. Ingresa con `1075000002` / `sena2026` (instructor).
